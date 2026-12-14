@@ -24,15 +24,33 @@ input string suffix="";          // Symbol Suffix
 input bool Alerts=true;
 input double InpMaxLossPercent=5.0; // Default Max Account Loss (%)
 
+//--- Risk management mode: which protection is armed
+enum ENUM_RISK_MODE
+  {
+   RISK_MODE_PERCENT=0,     // Max Account Loss %
+   RISK_MODE_UNIDADES=1     // Unidades from 1st Position
+  };
+
+input ENUM_RISK_MODE InpRiskMode=RISK_MODE_UNIDADES; // Risk Mode active at startup
+input double InpUnidades=2.5;         // Unidades (distance from 1st position)
+input double InpUnidadeValue=5.0;     // USD per 1 Unidade
+input bool UnidCloseAllSymbols=false; // Unidades trigger closes ALL account positions (false = this symbol only)
+
 datetime curtime, prevtime;
 int dig=1;
 CTrade trade;
+
+//--- live risk mode (toggled with the "Mode" button on the panel)
+ENUM_RISK_MODE currentRiskMode=RISK_MODE_UNIDADES;
 
 //+------------------------------------------------------------------+
 //| Expert initialization function                                   |
 //+------------------------------------------------------------------+
 int OnInit()
   {
+   //--- start in the mode chosen in the inputs
+   currentRiskMode = InpRiskMode;
+
    if(buttons)
      {
       //Lot Size Selector
@@ -100,6 +118,25 @@ int OnInit()
       ObjectSetInteger(0,"MaxLossSize",OBJPROP_FONTSIZE,10);
       ObjectSetInteger(0,"MaxLossSize",OBJPROP_READONLY,false);
       //-----------------------------------------------
+
+      //--- NEW PANEL CONTROLS: Risk Mode Switch ---
+      ObjectCreate(0,"RiskModeBtn",OBJ_BUTTON,0,0,0);
+      ObjectSetInteger(0,"RiskModeBtn",OBJPROP_COLOR,clrBlack);
+      ObjectSetInteger(0,"RiskModeBtn",OBJPROP_BGCOLOR,clrGold);
+      ObjectSetInteger(0,"RiskModeBtn",OBJPROP_CORNER,CORNER_RIGHT_LOWER);
+      ObjectSetInteger(0,"RiskModeBtn",OBJPROP_XDISTANCE,xoff);
+      ObjectSetInteger(0,"RiskModeBtn",OBJPROP_YDISTANCE,yoff+95);
+      ObjectSetInteger(0,"RiskModeBtn",OBJPROP_XSIZE,125);
+      ObjectSetInteger(0,"RiskModeBtn",OBJPROP_YSIZE,15);
+      ObjectSetInteger(0,"RiskModeBtn",OBJPROP_STATE,0);
+      ObjectSetString(0,"RiskModeBtn",OBJPROP_FONT,"Arial");
+      ObjectSetString(0,"RiskModeBtn",OBJPROP_TEXT,"Mode: Unidades");
+      ObjectSetInteger(0,"RiskModeBtn",OBJPROP_FONTSIZE,8);
+      ObjectSetInteger(0,"RiskModeBtn",OBJPROP_SELECTABLE,0);
+      //-----------------------------------------------
+
+      //--- apply the active mode to the panel (button caption)
+      ApplyRiskModeUI();
 
       //Buys
       ObjectCreate(0,"BuyMarket",OBJ_BUTTON,0,0,0);
@@ -185,6 +222,7 @@ void OnDeinit(const int reason)
    ObjectDelete(0,"LotPlus");
    ObjectDelete(0,"MaxLossLabel");
    ObjectDelete(0,"MaxLossSize");
+   ObjectDelete(0,"RiskModeBtn");
    ObjectDelete(0,"BuyMarket");
    ObjectDelete(0,"SellMarket");
    ObjectDelete(0,"CloseP");
@@ -199,6 +237,19 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
   {
    if(id == CHARTEVENT_OBJECT_CLICK)
      {
+      // --- RISK MODE SWITCH ---
+      if(sparam == "RiskModeBtn")
+        {
+         if(currentRiskMode == RISK_MODE_PERCENT)
+            currentRiskMode = RISK_MODE_UNIDADES;
+         else
+            currentRiskMode = RISK_MODE_PERCENT;
+
+         ApplyRiskModeUI();
+         ObjectSetInteger(0,"RiskModeBtn",OBJPROP_STATE,0);
+         ChartRedraw();
+        }
+
       // --- BUY BUTTON ---
       if(sparam == "BuyMarket")
         {
@@ -339,7 +390,11 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
 //+------------------------------------------------------------------+
 void OnTick()
   {
-   CheckAndCloseOnMaxLoss();
+   //--- risk management: run the protection of the selected mode only
+   if(currentRiskMode == RISK_MODE_PERCENT)
+      CheckAndCloseOnMaxLoss();
+   else
+      CheckAndCloseOnUnidades();
 
    if(_Digits==3 || _Digits==5) dig=10;
    else dig=1;
@@ -366,6 +421,22 @@ void OnTick()
   }
 
 //+------------------------------------------------------------------+
+//| Applies the active risk mode to the panel                        |
+//| (updates the mode button caption)                                |
+//+------------------------------------------------------------------+
+void ApplyRiskModeUI()
+{
+   if(!buttons) return;
+
+   if(currentRiskMode == RISK_MODE_PERCENT)
+      ObjectSetString(0,"RiskModeBtn",OBJPROP_TEXT,"Mode: Max Loss %");
+   else
+      ObjectSetString(0,"RiskModeBtn",OBJPROP_TEXT,"Mode: Unidades");
+
+   ChartRedraw();
+}
+
+//+------------------------------------------------------------------+
 //| Automatic Account Drawdown Protection Logic                      |
 //+------------------------------------------------------------------+
 void CheckAndCloseOnMaxLoss()
@@ -384,6 +455,114 @@ void CheckAndCloseOnMaxLoss()
       Alert("CRITICAL: Max account loss limit breached! Liquidation triggered.");
       ForceCloseAll();
    }
+}
+
+//+------------------------------------------------------------------+
+//| Unidades Protection Logic                                        |
+//|                                                                  |
+//| Tracks the 1st (oldest) BUY and the 1st (oldest) SELL position   |
+//| opened on this symbol. 1 unidade = InpUnidadeValue (5 USD) of    |
+//| price movement. If price moves "Unidades" (default 2.5) unidades |
+//| AGAINST the 1st position, all positions are closed:              |
+//|   BUY basket : Bid <= 1st Buy open price  - (unidades x USD)     |
+//|   SELL basket: Ask >= 1st Sell open price + (unidades x USD)     |
+//| Scanned fresh on every tick, so it also works after a terminal   |
+//| restart and adapts if the 1st position is closed manually.       |
+//+------------------------------------------------------------------+
+void CheckAndCloseOnUnidades()
+{
+   //--- settings come from the EA input parameters (not editable on the chart panel)
+   double unidCount = InpUnidades;
+   double unidValue = InpUnidadeValue;
+
+   //--- distance in price terms (quote currency, e.g. USD on XAUUSD)
+   double threshold = unidCount * unidValue;
+   if(threshold <= 0) return;
+
+   //--- find the 1st (oldest) BUY and the 1st (oldest) SELL on this symbol
+   int      buyCount=0, sellCount=0;
+   datetime firstBuyTime=0, firstSellTime=0;
+   ulong    firstBuyTicket=0, firstSellTicket=0;
+   double   firstBuyPrice=0.0, firstSellPrice=0.0;
+
+   for(int i=PositionsTotal()-1; i>=0; i--)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket <= 0) continue;
+      if(!PositionSelectByTicket(ticket)) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+
+      datetime openTime = (datetime)PositionGetInteger(POSITION_TIME);
+      long type = PositionGetInteger(POSITION_TYPE);
+
+      if(type == POSITION_TYPE_BUY)
+        {
+         buyCount++;
+         if(firstBuyTicket == 0 || openTime < firstBuyTime ||
+            (openTime == firstBuyTime && ticket < firstBuyTicket))
+           {
+            firstBuyTicket = ticket;
+            firstBuyTime   = openTime;
+            firstBuyPrice  = PositionGetDouble(POSITION_PRICE_OPEN);
+           }
+        }
+      else if(type == POSITION_TYPE_SELL)
+        {
+         sellCount++;
+         if(firstSellTicket == 0 || openTime < firstSellTime ||
+            (openTime == firstSellTime && ticket < firstSellTicket))
+           {
+            firstSellTicket = ticket;
+            firstSellTime   = openTime;
+            firstSellPrice  = PositionGetDouble(POSITION_PRICE_OPEN);
+           }
+        }
+     }
+
+   //--- check the trigger against each basket
+   bool   trigger=false;
+   string reason="";
+
+   if(buyCount > 0 && firstBuyPrice > 0)
+     {
+      double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      double triggerPrice = firstBuyPrice - threshold;
+      if(bid <= triggerPrice)
+        {
+         trigger = true;
+         reason = StringFormat("BUY basket: Bid %s <= %s (1st Buy @ %s - %.2f unidades x %.2f)",
+                               DoubleToString(bid, _Digits),
+                               DoubleToString(triggerPrice, _Digits),
+                               DoubleToString(firstBuyPrice, _Digits),
+                               unidCount, unidValue);
+        }
+     }
+
+   if(!trigger && sellCount > 0 && firstSellPrice > 0)
+     {
+      double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      double triggerPrice = firstSellPrice + threshold;
+      if(ask >= triggerPrice)
+        {
+         trigger = true;
+         reason = StringFormat("SELL basket: Ask %s >= %s (1st Sell @ %s + %.2f unidades x %.2f)",
+                               DoubleToString(ask, _Digits),
+                               DoubleToString(triggerPrice, _Digits),
+                               DoubleToString(firstSellPrice, _Digits),
+                               unidCount, unidValue);
+        }
+     }
+
+   if(trigger)
+     {
+      Alert("UNIDADES LIMIT HIT on ", _Symbol, "! Closing all positions. ", reason);
+      Print("UNIDADES LIMIT HIT on ", _Symbol, "! ", reason);
+
+      if(UnidCloseAllSymbols)
+         ForceCloseAll();        // every position and pending order on the account
+      else
+         ForceCloseAllSymbol();  // only positions/pending orders of this chart's symbol
+     }
 }
 
 //+------------------------------------------------------------------+
@@ -413,6 +592,45 @@ void ForceCloseAll()
          if(!trade.OrderDelete(ticket))
            {
             Print("ForceCloseAll OrderDelete Error: ", GetLastError());
+           }
+        }
+     }
+   ChartRedraw();
+}
+
+//+------------------------------------------------------------------+
+//| Close all positions and delete pending orders of THIS symbol only|
+//+------------------------------------------------------------------+
+void ForceCloseAllSymbol()
+{
+   for(int i=PositionsTotal()-1; i>=0; i--)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket <= 0) continue;
+      if(PositionSelectByTicket(ticket))
+        {
+         if(PositionGetString(POSITION_SYMBOL) == _Symbol)
+           {
+            if(!trade.PositionClose(ticket))
+              {
+               Print("ForceCloseAllSymbol PositionClose Error: ", GetLastError());
+              }
+           }
+        }
+     }
+
+   for(int i=OrdersTotal()-1; i>=0; i--)
+     {
+      ulong ticket = OrderGetTicket(i);
+      if(ticket <= 0) continue;
+      if(OrderSelect(ticket))
+        {
+         if(OrderGetString(ORDER_SYMBOL) == _Symbol)
+           {
+            if(!trade.OrderDelete(ticket))
+              {
+               Print("ForceCloseAllSymbol OrderDelete Error: ", GetLastError());
+              }
            }
         }
      }
